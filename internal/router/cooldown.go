@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"math"
 	"math/rand"
 	"net/http"
@@ -241,10 +242,69 @@ func modelCapacityKey(providerID, upstreamModel string) string {
 	return providerID + "\x00" + upstreamModel
 }
 
-// markModelAtCapacity benches a provider/model pair for the shared 429 window
-// after the upstream reported that model at capacity. Capacity is a
-// provider-side condition shared by every account, so the bench lives on the
-// pair instead of flagging whichever credential happened to observe it.
+// Capacity escalation. One account reporting "Selected model is at capacity" is
+// usually a blip on that account: in production the same account served the
+// same model again within a minute in most cases. Only when a second, different
+// account reports the same pair inside this window, with no success in
+// between, is the model treated as saturated for the whole provider.
+const (
+	modelCapacityEscalationWindow   = time.Minute
+	modelCapacityEscalationAccounts = 2
+)
+
+// noteModelAtCapacity handles an upstream "Selected model is at capacity"
+// report. The account that saw it sits out the 429 window for that model only,
+// so the request (and the session's next one) moves to another account instead
+// of retrying the saturated one. The account itself is never flagged, and its
+// failure count is left alone so a capacity blip does not escalate later
+// rate-limit backoffs. Once enough distinct accounts agree, the whole
+// provider/model pair is benched.
+func (r *Router) noteModelAtCapacity(ctx context.Context, providerID, credentialID, upstreamModel string, err error) {
+	now := time.Now()
+	if credentialID == "" || upstreamModel == "" {
+		// Nothing account-specific to cool down: fall back to the shared bench.
+		r.markModelAtCapacity(providerID, upstreamModel, now)
+		return
+	}
+	until := applyJitter(r.cooldowns.Status429, r.cooldowns.Max, now)
+	count := r.store.ModelCooldownCount(ctx, credentialID, upstreamModel)
+	_ = r.store.SetModelCooldown(ctx, credentialID, upstreamModel, providers.CodeUpstreamModelAtCapacity, err.Error(), until, http.StatusTooManyRequests, count)
+	if r.reportModelAtCapacity(providerID, credentialID, upstreamModel, now) {
+		r.markModelAtCapacity(providerID, upstreamModel, now)
+	}
+}
+
+// reportModelAtCapacity records that credentialID saw the pair at capacity and
+// reports whether enough distinct accounts have done so recently to bench the
+// pair for every account.
+func (r *Router) reportModelAtCapacity(providerID, credentialID, upstreamModel string, now time.Time) bool {
+	if providerID == "" || upstreamModel == "" {
+		return false
+	}
+	key := modelCapacityKey(providerID, upstreamModel)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capacityReports == nil {
+		r.capacityReports = make(map[string]map[string]time.Time)
+	}
+	reports := r.capacityReports[key]
+	if reports == nil {
+		reports = make(map[string]time.Time)
+		r.capacityReports[key] = reports
+	}
+	for id, reportedAt := range reports {
+		if now.Sub(reportedAt) > modelCapacityEscalationWindow {
+			delete(reports, id)
+		}
+	}
+	reports[credentialID] = now
+	return len(reports) >= modelCapacityEscalationAccounts
+}
+
+// markModelAtCapacity benches a provider/model pair for the shared 429 window.
+// It is the escalation step of noteModelAtCapacity: several accounts reporting
+// the same pair at capacity means the model itself is saturated, so probing it
+// with yet another account would only add load.
 func (r *Router) markModelAtCapacity(providerID, upstreamModel string, now time.Time) {
 	if providerID == "" || upstreamModel == "" {
 		return
@@ -275,10 +335,13 @@ func (r *Router) modelCapacityUntil(providerID, upstreamModel string, now time.T
 	return until, true
 }
 
-// clearModelAtCapacity lifts the shared bench: a successful dispatch means
-// upstream capacity for the pair has returned.
+// clearModelAtCapacity lifts the shared bench and forgets pending capacity
+// reports: a successful dispatch means upstream capacity for the pair has
+// returned, so earlier blips no longer count toward an escalation.
 func (r *Router) clearModelAtCapacity(providerID, upstreamModel string) {
+	key := modelCapacityKey(providerID, upstreamModel)
 	r.mu.Lock()
-	delete(r.modelCapacity, modelCapacityKey(providerID, upstreamModel))
+	delete(r.modelCapacity, key)
+	delete(r.capacityReports, key)
 	r.mu.Unlock()
 }

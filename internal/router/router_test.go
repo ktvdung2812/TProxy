@@ -610,7 +610,7 @@ func TestAllModelCooldownsReturnRateLimitedError(t *testing.T) {
 	}
 }
 
-func TestModelAtCapacityBenchesProviderRouteWithoutFlaggingCredential(t *testing.T) {
+func TestModelAtCapacityFailsOverAccountsThenBenchesPairWhenTheyAgree(t *testing.T) {
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -642,10 +642,10 @@ func TestModelAtCapacityBenchesProviderRouteWithoutFlaggingCredential(t *testing
 	if !errors.As(err, &providerErr) || providerErr.Code != providers.CodeUpstreamModelAtCapacity {
 		t.Fatalf("error = %v, want %s", err, providers.CodeUpstreamModelAtCapacity)
 	}
-	// The shared pair bench is set after the first attempt, so the second
-	// credential on the same provider must not probe the saturated model.
-	if calls.Load() != 1 {
-		t.Fatalf("upstream calls = %d, want 1 — saturated pair should not be probed per account", calls.Load())
+	// One account's capacity report only rests that account, so the request
+	// fails over to the second account; when it agrees, the pair is benched.
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want 2 — the second account should be tried", calls.Load())
 	}
 	for _, credentialID := range []string{"cred-a", "cred-b"} {
 		credential, credErr := dataStore.CredentialByID(context.Background(), credentialID)
@@ -655,8 +655,8 @@ func TestModelAtCapacityBenchesProviderRouteWithoutFlaggingCredential(t *testing
 		if credential.Status != "healthy" || !credential.CooldownUntil.IsZero() || credential.LastErrorCode != "" {
 			t.Fatalf("credential %s was flagged for an upstream capacity condition: %+v", credentialID, credential)
 		}
-		if until, untilErr := dataStore.ModelCooldownUntil(context.Background(), credentialID, "saturated", time.Now()); untilErr != nil || !until.IsZero() {
-			t.Fatalf("credential %s model cooldown = %v, %v; want none", credentialID, until, untilErr)
+		if until, untilErr := dataStore.ModelCooldownUntil(context.Background(), credentialID, "saturated", time.Now()); untilErr != nil || !until.After(time.Now()) {
+			t.Fatalf("credential %s model cooldown = %v, %v; want active for the saturated model", credentialID, until, untilErr)
 		}
 	}
 	// While the pair bench is active the route is skipped entirely: no new
@@ -665,8 +665,8 @@ func TestModelAtCapacityBenchesProviderRouteWithoutFlaggingCredential(t *testing
 	if err == nil {
 		t.Fatal("expected error while capacity bench is active")
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("upstream calls = %d, want 1 — benched route was probed again", calls.Load())
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want 2 — benched route was probed again", calls.Load())
 	}
 	if !errors.As(err, &providerErr) || providerErr.Status != http.StatusTooManyRequests {
 		t.Fatalf("second error = %v, want 429", err)
@@ -766,7 +766,7 @@ func TestModelAtCapacityLeavesCredentialEligibleForOtherModels(t *testing.T) {
 	}
 }
 
-func TestMidStreamResponseFailedAtCapacityBenchesPairWithoutFlaggingCredential(t *testing.T) {
+func TestMidStreamResponseFailedAtCapacityRestsAccountWithoutFlaggingIt(t *testing.T) {
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -808,11 +808,11 @@ func TestMidStreamResponseFailedAtCapacityBenchesPairWithoutFlaggingCredential(t
 	if credential.Status != "healthy" || !credential.CooldownUntil.IsZero() || credential.LastErrorCode != "" {
 		t.Fatalf("credential was flagged for upstream capacity: %+v", credential)
 	}
-	if until, untilErr := dataStore.ModelCooldownUntil(context.Background(), "credential", "saturated", time.Now()); untilErr != nil || !until.IsZero() {
-		t.Fatalf("model cooldown = %v, %v; want none", until, untilErr)
+	if until, untilErr := dataStore.ModelCooldownUntil(context.Background(), "credential", "saturated", time.Now()); untilErr != nil || !until.After(time.Now()) {
+		t.Fatalf("model cooldown = %v, %v; want active for the saturated model", until, untilErr)
 	}
-	// The shared bench applies to the next request: the route is skipped
-	// without another probe against the saturated upstream model.
+	// The account rests for this model, so the next request does not probe the
+	// saturated upstream model again through it.
 	_, err = requestRouter.ExecuteStream(context.Background(), *model, canonical.Request{RequestID: "capacity-stream-2", Stream: true, Messages: []canonical.Message{{Role: "user", Content: "hello"}}})
 	if err == nil {
 		t.Fatal("expected error while capacity bench is active")

@@ -234,7 +234,7 @@ func workflowTestStore(t *testing.T) *store.Store {
 	return dataStore
 }
 
-func TestWrapEventsBenchesProviderRouteOnMidStreamModelCapacity(t *testing.T) {
+func TestWrapEventsRestsAccountOnMidStreamModelCapacity(t *testing.T) {
 	dataStore := workflowTestStore(t)
 	requestRouter := New(dataStore, providers.NewRegistry())
 	input := make(chan canonical.Event, 2)
@@ -252,17 +252,12 @@ func TestWrapEventsBenchesProviderRouteOnMidStreamModelCapacity(t *testing.T) {
 	if len(usage) != 1 || usage[0].Status != 429 || usage[0].ErrorCode != providers.CodeUpstreamModelAtCapacity {
 		t.Fatalf("capacity stream usage=%+v", usage)
 	}
-	// Capacity is a provider-side condition: the pair gets a shared bench while
-	// the credential itself is never flagged.
-	if until, err := dataStore.ModelCooldownUntil(context.Background(), selection.Credential.ID, selection.Route.UpstreamModel, time.Now()); err != nil || !until.IsZero() {
-		t.Fatalf("credential model cooldown = %v, %v; want none", until, err)
-	}
-	if _, benched := requestRouter.modelCapacityUntil(selection.Provider.ID, selection.Route.UpstreamModel, time.Now()); !benched {
-		t.Fatal("model at capacity mid-stream did not bench the provider/model pair")
-	}
+	// One account reporting capacity rests that account for the model; the
+	// pair stays open for the provider's other accounts.
+	assertCapacityRestedAccountOnly(t, dataStore, requestRouter, selection)
 }
 
-func TestWrapEventsBenchesProviderRouteOnPassthroughCapacityFailure(t *testing.T) {
+func TestWrapEventsRestsAccountOnPassthroughCapacityFailure(t *testing.T) {
 	dataStore := workflowTestStore(t)
 	requestRouter := New(dataStore, providers.NewRegistry())
 	input := make(chan canonical.Event, 1)
@@ -283,12 +278,7 @@ func TestWrapEventsBenchesProviderRouteOnPassthroughCapacityFailure(t *testing.T
 	if len(usage) != 1 || usage[0].Status != 429 || usage[0].ErrorCode != providers.CodeUpstreamModelAtCapacity {
 		t.Fatalf("passthrough capacity usage=%+v", usage)
 	}
-	if until, err := dataStore.ModelCooldownUntil(context.Background(), selection.Credential.ID, selection.Route.UpstreamModel, time.Now()); err != nil || !until.IsZero() {
-		t.Fatalf("credential model cooldown = %v, %v; want none", until, err)
-	}
-	if _, benched := requestRouter.modelCapacityUntil(selection.Provider.ID, selection.Route.UpstreamModel, time.Now()); !benched {
-		t.Fatal("passthrough response.failed at capacity did not bench the provider/model pair")
-	}
+	assertCapacityRestedAccountOnly(t, dataStore, requestRouter, selection)
 }
 
 func TestWrapEventsDoesNotBenchOnGenericMidStreamFailure(t *testing.T) {
@@ -307,5 +297,96 @@ func TestWrapEventsDoesNotBenchOnGenericMidStreamFailure(t *testing.T) {
 	}
 	if !until.IsZero() {
 		t.Fatal("generic mid-stream failure should not bench the credential")
+	}
+}
+
+// assertCapacityRestedAccountOnly checks the outcome of a single capacity
+// report: the account that saw it sits out the model, the account itself is not
+// flagged, and the provider/model pair stays open for other accounts.
+func assertCapacityRestedAccountOnly(t *testing.T, dataStore *store.Store, requestRouter *Router, selection Selection) {
+	t.Helper()
+	until, err := dataStore.ModelCooldownUntil(context.Background(), selection.Credential.ID, selection.Route.UpstreamModel, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !until.After(time.Now()) {
+		t.Fatal("account that reported the model at capacity was not rested for that model")
+	}
+	if _, benched := requestRouter.modelCapacityUntil(selection.Provider.ID, selection.Route.UpstreamModel, time.Now()); benched {
+		t.Fatal("a single account's capacity report benched the whole provider/model pair")
+	}
+}
+
+// Codex aborts the moment it reads an error frame, before the response.failed
+// that follows it. That hang-up must not turn the upstream's capacity failure
+// into a client cancellation, or no cooldown is ever applied and session
+// affinity keeps sending the conversation back to the saturated account.
+func TestWrapEventsKeepsCapacityFailureWhenClientHangsUpOnErrorFrame(t *testing.T) {
+	dataStore := workflowTestStore(t)
+	requestRouter := New(dataStore, providers.NewRegistry())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	input := make(chan canonical.Event, 2)
+	input <- canonical.Event{Type: canonical.EventResponsesSSE, SSEEvent: "response.created", SSEData: []byte(`{"type":"response.created","response":{"id":"resp_1"}}`)}
+	input <- canonical.Event{
+		Type:     canonical.EventResponsesSSE,
+		SSEEvent: "error",
+		SSEData:  []byte(`{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Selected model is at capacity. Please try a different model."}}`),
+	}
+	// The upstream keeps the stream open: response.failed has not arrived yet.
+	selection := workflowTestSelection()
+	output := requestRouter.wrapEvents(ctx, workflowTestModel(), selection, canonical.Request{RequestID: "capacity-error-frame"}, time.Now(), input, nil)
+	for event := range output {
+		if event.SSEEvent == "error" {
+			cancel()
+		}
+	}
+	usage, err := dataStore.RecentUsage(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(usage) != 1 || usage[0].Status != 429 || usage[0].ErrorCode != providers.CodeUpstreamModelAtCapacity {
+		t.Fatalf("capacity error-frame usage=%+v, want 429 %s", usage, providers.CodeUpstreamModelAtCapacity)
+	}
+	assertCapacityRestedAccountOnly(t, dataStore, requestRouter, selection)
+}
+
+func TestModelAtCapacityBenchesPairOnlyWhenAccountsAgree(t *testing.T) {
+	dataStore := workflowTestStore(t)
+	requestRouter := New(dataStore, providers.NewRegistry())
+	ctx := context.Background()
+	capacityErr := &providers.ProviderError{Status: 429, Code: providers.CodeUpstreamModelAtCapacity, Message: "Selected model is at capacity. Please try a different model."}
+	pairBenched := func() bool {
+		_, benched := requestRouter.modelCapacityUntil("codex", "gpt-model", time.Now())
+		return benched
+	}
+
+	// The same account reporting twice is still one account's blip.
+	requestRouter.setCredentialCooldown(ctx, "codex", "account-a", "gpt-model", capacityErr)
+	requestRouter.setCredentialCooldown(ctx, "codex", "account-a", "gpt-model", capacityErr)
+	if pairBenched() {
+		t.Fatal("one account's repeated capacity reports benched the pair")
+	}
+
+	// A success on the pair means capacity is back: earlier reports no longer count.
+	requestRouter.clearModelAtCapacity("codex", "gpt-model")
+	requestRouter.setCredentialCooldown(ctx, "codex", "account-b", "gpt-model", capacityErr)
+	if pairBenched() {
+		t.Fatal("a report from before a success counted toward the escalation")
+	}
+
+	// A second, different account agreeing inside the window benches the pair.
+	requestRouter.setCredentialCooldown(ctx, "codex", "account-c", "gpt-model", capacityErr)
+	if !pairBenched() {
+		t.Fatal("two accounts reporting the model at capacity did not bench the pair")
+	}
+	for _, account := range []string{"account-a", "account-b", "account-c"} {
+		until, err := dataStore.ModelCooldownUntil(ctx, account, "gpt-model", time.Now())
+		if err != nil || !until.After(time.Now()) {
+			t.Fatalf("%s model cooldown = %v, %v; want active", account, until, err)
+		}
+	}
+	if _, benched := requestRouter.modelCapacityUntil("codex", "other-model", time.Now()); benched {
+		t.Fatal("capacity on one model benched a sibling model")
 	}
 }

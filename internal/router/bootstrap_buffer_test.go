@@ -7,11 +7,13 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tproxy/tproxy/internal/canonical"
 	"github.com/tproxy/tproxy/internal/config"
 	"github.com/tproxy/tproxy/internal/providers"
 	"github.com/tproxy/tproxy/internal/router"
+	"github.com/tproxy/tproxy/internal/store"
 )
 
 // codexHandshakeThen writes a Responses handshake followed by body as SSE.
@@ -39,6 +41,14 @@ const codexTextThenDone = "event: response.output_text.delta\ndata: {\"type\":\"
 // answers with handshake+overload and credential "two" answers with text.
 func codexBootstrapRouter(t *testing.T, buffering bool) (*router.Router, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
+	requestRouter, _, healthyCalls, overloadCalls := codexBootstrapRouterWith(t, buffering, config.CooldownConfig{Disabled: true}, codexAtCapacityFrame)
+	return requestRouter, healthyCalls, overloadCalls
+}
+
+// codexBootstrapRouterWith is codexBootstrapRouter with an explicit cooldown
+// policy and overload body, returning the store so tests can inspect cooldowns.
+func codexBootstrapRouterWith(t *testing.T, buffering bool, cooldown config.CooldownConfig, overloadBody string) (*router.Router, *store.Store, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
 	t.Setenv("TPROXY_CODEX_ONE", "codex-one")
 	t.Setenv("TPROXY_CODEX_TWO", "codex-two")
 
@@ -48,7 +58,7 @@ func codexBootstrapRouter(t *testing.T, buffering bool) (*router.Router, *atomic
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if token == "codex-one" {
 			overloadCalls.Add(1)
-			codexHandshakeThen(w, codexAtCapacityFrame)
+			codexHandshakeThen(w, overloadBody)
 			return
 		}
 		healthyCalls.Add(1)
@@ -71,9 +81,9 @@ func codexBootstrapRouter(t *testing.T, buffering bool) (*router.Router, *atomic
 	}
 	dataStore := newStore(t, cfg)
 	requestRouter := router.New(dataStore, providers.NewRegistry())
-	requestRouter.ConfigureRouting(config.RoutingConfig{Strategy: "round-robin", Cooldown: config.CooldownConfig{Disabled: true}})
+	requestRouter.ConfigureRouting(config.RoutingConfig{Strategy: "round-robin", Cooldown: cooldown})
 	requestRouter.ConfigureUpstream(config.UpstreamConfig{Codex: config.CodexUpstreamConfig{StreamBootstrapBuffering: buffering}})
-	return requestRouter, &healthyCalls, &overloadCalls
+	return requestRouter, dataStore, &healthyCalls, &overloadCalls
 }
 
 func streamCodex(t *testing.T, requestRouter *router.Router) ([]canonical.Event, error) {
@@ -163,5 +173,47 @@ func TestCodexBootstrapBufferingOffPassesOverloadThrough(t *testing.T) {
 	}
 	if !strings.Contains(eventSummary(events), "response.failed") {
 		t.Fatalf("expected the raw overload frame, got %s", eventSummary(events))
+	}
+}
+
+// codexErrorThenFailedFrames is the shape where the capacity error arrives in an
+// error frame before response.failed.
+const codexErrorThenFailedFrames = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"message\":\"Selected model is at capacity. Please try a different model.\"}}\n\n" +
+	"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Selected model is at capacity. Please try a different model.\"}}}\n\n"
+
+// With the real cooldown policy (not disabled), one account at capacity must
+// still fail over to the next account rather than benching the whole
+// provider/model pair and refusing the request.
+func TestCodexBootstrapBufferingFailsOverWithCooldownsEnabled(t *testing.T) {
+	for name, overloadBody := range map[string]string{
+		"response.failed":            codexAtCapacityFrame,
+		"error then response.failed": codexErrorThenFailedFrames,
+	} {
+		t.Run(name, func(t *testing.T) {
+			requestRouter, dataStore, healthyCalls, overloadCalls := codexBootstrapRouterWith(t, true, config.CooldownConfig{}, overloadBody)
+
+			events, err := streamCodex(t, requestRouter)
+			if err != nil {
+				t.Fatalf("ExecuteStream = %v", err)
+			}
+			if overloadCalls.Load() != 1 || healthyCalls.Load() != 1 {
+				t.Fatalf("calls overload=%d healthy=%d, want 1/1", overloadCalls.Load(), healthyCalls.Load())
+			}
+			for _, event := range events {
+				if event.Type == canonical.EventError || event.SSEEvent == "error" || event.SSEEvent == "response.failed" {
+					t.Fatalf("client saw the failed attempt: %s", eventSummary(events))
+				}
+			}
+			if !strings.Contains(eventSummary(events), "response.output_text.delta") {
+				t.Fatalf("client never saw the text: %s", eventSummary(events))
+			}
+			// The saturated account rests for this model; the healthy one does not.
+			if until, err := dataStore.ModelCooldownUntil(context.Background(), "one", "gpt-5.6-sol", time.Now()); err != nil || !until.After(time.Now()) {
+				t.Fatalf("account one model cooldown = %v, %v; want active", until, err)
+			}
+			if until, err := dataStore.ModelCooldownUntil(context.Background(), "two", "gpt-5.6-sol", time.Now()); err != nil || !until.IsZero() {
+				t.Fatalf("account two model cooldown = %v, %v; want none", until, err)
+			}
+		})
 	}
 }

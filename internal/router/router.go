@@ -65,6 +65,7 @@ type Router struct {
 	sessions              map[string]sessionBinding
 	providerStreams       map[string]int
 	modelCapacity         map[string]time.Time
+	capacityReports       map[string]map[string]time.Time
 	pricing               *pricing.Catalog
 	modelsRegistry        *pricing.ModelsRegistry
 	circuitBreakers       *resilience.Registry
@@ -412,6 +413,7 @@ func (r *Router) ResetRotationRuntimeState() {
 	r.mu.Lock()
 	r.rotation = make(map[string]int)
 	r.modelCapacity = make(map[string]time.Time)
+	r.capacityReports = make(map[string]map[string]time.Time)
 	r.mu.Unlock()
 }
 
@@ -1411,6 +1413,30 @@ func (r *Router) wrapEvents(ctx context.Context, model store.PublicModel, select
 		terminal := false
 		errorCode := ""
 		errorMessage := ""
+		// upstreamFailed records that the upstream already reported this
+		// attempt as failed. Codex hangs up the moment it reads an error frame,
+		// often before the response.failed that follows it, so a cancellation
+		// after a failure is the client reacting to that failure, not abandoning
+		// a healthy stream. The failure must stay on record so the cooldown it
+		// calls for still applies.
+		upstreamFailed := false
+		clientCanceled := func() {
+			if upstreamFailed {
+				return
+			}
+			status = 499
+			errorCode = "client_canceled"
+		}
+		noteResponsesFailure := func(data []byte) {
+			failedStatus, failedCode, failedMessage := responsesFailure(data)
+			// An error frame and the response.failed after it describe the same
+			// failure; never let a generic frame overwrite a capacity verdict.
+			if upstreamFailed && errorCode == providers.CodeUpstreamModelAtCapacity && failedCode != errorCode {
+				return
+			}
+			upstreamFailed = true
+			status, errorCode, errorMessage = failedStatus, failedCode, failedMessage
+		}
 		var terminalErr error
 		var usage canonical.Usage
 		var ttft *int64
@@ -1419,8 +1445,7 @@ func (r *Router) wrapEvents(ctx context.Context, model store.PublicModel, select
 			var event canonical.Event
 			select {
 			case <-ctx.Done():
-				status = 499
-				errorCode = "client_canceled"
+				clientCanceled()
 				break stream
 			case next, ok := <-input:
 				if !ok {
@@ -1433,8 +1458,7 @@ func (r *Router) wrapEvents(ctx context.Context, model store.PublicModel, select
 				ttft = &elapsed
 			}
 			if ctx.Err() != nil {
-				status = 499
-				errorCode = "client_canceled"
+				clientCanceled()
 				break
 			}
 			if model.RewriteResponseModel {
@@ -1447,13 +1471,11 @@ func (r *Router) wrapEvents(ctx context.Context, model store.PublicModel, select
 					usage = mergeCanonicalUsage(usage, providers.UsageFromResponsesSSEData(event.SSEData))
 				case "response.failed":
 					terminal = true
-					status = http.StatusBadGateway
-					errorCode = "upstream_response_failed"
-					if message, ok := providers.ModelAtCapacitySSE(event.SSEData); ok {
-						status = http.StatusTooManyRequests
-						errorCode = providers.CodeUpstreamModelAtCapacity
-						errorMessage = message
-					}
+					noteResponsesFailure(event.SSEData)
+				case "error":
+					// Not terminal: the upstream normally follows it with
+					// response.failed, which the client should still receive.
+					noteResponsesFailure(event.SSEData)
 				}
 			}
 			if event.Usage != nil {
@@ -1469,6 +1491,7 @@ func (r *Router) wrapEvents(ctx context.Context, model store.PublicModel, select
 				if providerErr, ok := event.Err.(*providers.ProviderError); ok {
 					errorMessage = providerErr.Message
 				}
+				upstreamFailed = true
 				terminal = true
 			} else if event.Type == canonical.EventMessageEnd {
 				terminal = true
@@ -1476,8 +1499,7 @@ func (r *Router) wrapEvents(ctx context.Context, model store.PublicModel, select
 			select {
 			case out <- event:
 			case <-ctx.Done():
-				status = 499
-				errorCode = "client_canceled"
+				clientCanceled()
 				break stream
 			}
 			if terminal {
@@ -1512,9 +1534,9 @@ func (r *Router) wrapEvents(ctx context.Context, model store.PublicModel, select
 				r.setCredentialCooldown(context.Background(), selection.Provider.ID, selection.Credential.ID, selection.Route.UpstreamModel, terminalErr)
 			} else if errorCode == providers.CodeUpstreamModelAtCapacity {
 				// The stream had already started, so failover was impossible —
-				// but bench this provider/model pair briefly so the next
-				// request tries a different route instead of repeating the
-				// failing stream against a saturated upstream model.
+				// but rest this account for the model so the session's next
+				// request moves to another account instead of repeating the
+				// failing stream (escalating to the whole pair if accounts agree).
 				if errorMessage == "" {
 					errorMessage = "Selected model is at capacity"
 				}
@@ -1524,6 +1546,15 @@ func (r *Router) wrapEvents(ctx context.Context, model store.PublicModel, select
 		_ = r.store.AddUsage(context.Background(), store.UsageEvent{RequestID: request.RequestID, ClientAPIKeyID: requestClientAPIKeyID(request), ClusterBorrower: requestClusterBorrower(request), PublicModelID: model.ID, ProviderID: selection.Provider.ID, UpstreamModel: selection.Route.UpstreamModel, CredentialID: selection.Credential.ID, Attempt: selection.Attempt, Status: status, InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens, ReasoningTokens: usage.ReasoningTokens, CachedTokens: usage.CachedTokens, CacheCreationTokens: usage.CacheCreationTokens, TTFTMS: ttft, TokensSaved: requestTokensSaved(request), EstimatedCostUSD: r.estimateCost(usage, selection), QueueMS: selection.QueueMS, RoutingReason: selection.RoutingReason, LatencyMS: time.Since(start).Milliseconds(), ErrorCode: errorCode, CreatedAt: time.Now()})
 	}()
 	return out
+}
+
+// responsesFailure maps a passthrough failure frame (response.failed or error)
+// onto the status and code the stream is recorded with.
+func responsesFailure(data []byte) (status int, code, message string) {
+	if message, ok := providers.ModelAtCapacitySSE(data); ok {
+		return http.StatusTooManyRequests, providers.CodeUpstreamModelAtCapacity, message
+	}
+	return http.StatusBadGateway, "upstream_response_failed", ""
 }
 
 func mergeCanonicalUsage(current, update canonical.Usage) canonical.Usage {
@@ -2468,12 +2499,10 @@ func (r *Router) setCredentialCooldown(ctx context.Context, providerID, credenti
 		return
 	}
 	if providers.Code(err) == providers.CodeUpstreamModelAtCapacity {
-		// "Selected model is at capacity" is a provider-side condition shared
-		// by every account on the provider. Bench the pair briefly instead of
-		// flagging the credential that happened to observe it, and probe again
-		// on the same account after the window rather than escalating a
-		// per-account backoff for a congestion the account did not cause.
-		r.markModelAtCapacity(providerID, upstreamModel, time.Now())
+		// "Selected model is at capacity" is usually a short blip on one
+		// account: rest that account for this model only and let the request
+		// move on, benching the whole pair only when several accounts agree.
+		r.noteModelAtCapacity(ctx, providerID, credentialID, upstreamModel, err)
 		return
 	}
 	if credentialID == "" {
